@@ -31,6 +31,7 @@ import pytest
 
 import fulqrum as fq
 from fulqrum.gpu.distributed.operator_check import (
+    checked_cross_sector_table,
     spin_flip_corrections,
     unsupported_groups,
 )
@@ -40,6 +41,7 @@ from fulqrum.gpu.distributed.spin_flip import (
     correction_table,
     move_table,
 )
+from fulqrum.gpu.distributed.tile_tables import cross_sector_table
 from fulqrum.test.test_type2_differential import (
     NORB,
     ORDERINGS,
@@ -137,6 +139,21 @@ def penalised_hamiltonian(n_atoms, nelec, lam=LAMBDA):
     )
 
 
+def nudged_hamiltonian(n_atoms, nelec, lam=LAMBDA):
+    """H + lam S^2 with one direction of a single excitation changed by 1e-8, with the full-sector strings.
+
+    The subspace's own operator tables then fail their Hermiticity check and put every group in the generic tier,
+    while the group check (unsupported_groups) still accepts the operator.
+    """
+    alpha, beta = sector_strings(n_atoms, nelec[0]), sector_strings(n_atoms, nelec[1])
+    nudge = fq.FermionicOperator(2 * n_atoms, [("+-", [0, 2], 1e-8)])
+    return (
+        subspace_hamiltonian(penalised_operator(n_atoms, lam) + nudge, alpha, beta),
+        alpha,
+        beta,
+    )
+
+
 def placed(op, width, orbitals):
     """``op`` on len(orbitals) orbitals, with orbital k moved to orbitals[k] of ``width`` (block layout)."""
     modes = list(orbitals) + [width + p for p in orbitals]
@@ -198,6 +215,23 @@ def test_spin_penalty_groups_need_and_get_the_correction(n_atoms, nelec):
     corrections = spin_flip_corrections(hsub.spmv, n_atoms)
     assert sorted(corrections) == list(itertools.combinations(range(n_atoms), 2))
     np.testing.assert_allclose(list(corrections.values()), -LAMBDA, rtol=0, atol=1e-12)
+
+
+def test_alpha_beta_coefficients_come_from_the_checked_tables():
+    hsub, _, _ = penalised_hamiltonian(4, (2, 2))
+    nudged, _, _ = nudged_hamiltonian(4, (2, 2))
+    diagnostics = nudged.spmv._cpu_diagnostics()
+    assert diagnostics["tp_groups"] == 0 and diagnostics["residual_groups"] > 0
+    assert unsupported_groups(nudged.spmv, 4, spin_flips=True) == []
+    assert spin_flip_corrections(nudged.spmv, 4) == spin_flip_corrections(hsub.spmv, 4)
+    # The subspace's tables hold no cross-sector values; the checked tables hold the usual ones.
+    expected = cross_sector_table(hsub.spmv)
+    assert np.abs(expected).max() > 0.1
+    np.testing.assert_array_equal(cross_sector_table(nudged.spmv), 0.0)
+    np.testing.assert_allclose(
+        checked_cross_sector_table(nudged.spmv, 4), expected, rtol=0, atol=1e-14
+    )
+    np.testing.assert_array_equal(checked_cross_sector_table(hsub.spmv, 4), expected)
 
 
 def test_operators_without_direction_dependence_have_no_corrections():
@@ -352,6 +386,17 @@ def test_gpu_matvec_with_spin_penalty_above_64_orbitals(
     monkeypatch.setenv("FQ_AABB_CLIQUE_ENABLE", cliques)
     narrow, wide, alpha, beta = placed_hamiltonians(nelec, width, orbitals)
     check_gpu_matvec(wide, alpha, beta, ranks, 2, narrow)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ranks", [1, 2])
+@pytest.mark.parametrize("n_atoms,nelec", [(4, (2, 2)), (5, (3, 2))])
+def test_gpu_matvec_with_spin_penalty_when_the_subspace_tables_are_generic(
+    n_atoms, nelec, ranks
+):
+    hsub, alpha, beta = nudged_hamiltonian(n_atoms, nelec)
+    assert hsub.spmv._cpu_diagnostics()["tp_groups"] == 0
+    check_gpu_matvec(hsub, alpha, beta, ranks, 1, hsub)
 
 
 def check_gpu_eigenpair(hsub, s2_op, alpha, beta, n_atoms, nelec, workers):

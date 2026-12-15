@@ -46,6 +46,7 @@ from .recorder import MatvecRecorder, RecorderSettings
 from .grid import GridComms, TileGrid, discover_sources
 from .operator_check import (
     DIRECTION_TOLERANCE,
+    checked_cross_sector_table,
     spin_flip_corrections,
     unsupported_groups,
 )
@@ -2210,9 +2211,16 @@ class TileGPUResidentHamiltonian(LinearOperator):
         if grp4_direct is None:
             return
         corrections = spin_flip_corrections(spmv, self._num_alpha)
-        if self._host_arms or corrections:
-            # The exact same-direction values; with corrections, the first-term
-            # values of grp4_direct do not hold for the direction-dependent groups.
+        if corrections:
+            # The exact same-direction values: the first-term values of grp4_direct do not
+            # hold for the direction-dependent groups. They come from the tables the group
+            # check used; spmv.tables can hold every group in the generic tier.
+            g_dense = aabb_coefficients(
+                checked_cross_sector_table(spmv, self._num_alpha),
+                self._num_alpha,
+                self._num_beta,
+            )
+        elif self._host_arms:
             g_dense = aabb_coefficients(
                 cross_sector_table(spmv), self._num_alpha, self._num_beta
             )

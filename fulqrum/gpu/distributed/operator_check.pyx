@@ -18,6 +18,8 @@ from libc.stdint cimport uint8_t
 from libcpp cimport bool
 from libcpp.vector cimport vector
 
+import numpy as np
+
 from ...core.constants cimport width_t
 from ...core.qubit_operator cimport QubitOperator_t
 from ...core.spmv cimport FulqrumSpMV
@@ -59,6 +61,17 @@ cdef extern from "../../core/src/operator_tables.hpp":
                                                            const vector[vector[width_t]]& group_flips,
                                                            const CheckLayout& layout,
                                                            bool force_generic) except +
+
+
+cdef extern from "<array>":
+    cdef cppclass CheckPairCounts "std::array<std::size_t, 2>":
+        CheckPairCounts()
+        size_t& operator[](size_t)
+
+
+cdef extern from "../../core/src/tile_connections.hpp":
+    vector[T] check_cross_sector_table "build_cross_sector_table"[T](const CheckTables& tables,
+                                                                     const CheckPairCounts& num_pairs) except +
 
 
 GENERIC_REASONS = {
@@ -219,3 +232,26 @@ def spin_flip_corrections(FulqrumSpMV spmv, int num_alpha_qubits):
         if pair is not None:
             corrections[pair] = values[1].real - values[0].real
     return corrections
+
+
+def checked_cross_sector_table(FulqrumSpMV spmv, int num_alpha_qubits):
+    """The cross-sector coefficient table of ``tile_tables.cross_sector_table``, from the tables that
+    ``unsupported_groups`` checks.
+
+    ``cross_sector_table`` reads the subspace's own tables. Those put every group in the generic tier, with no
+    cross-sector values, when the operator fails their Hermiticity check (for example on a single excitation whose
+    two directions differ by more than round-off); the table would then be zero.
+    """
+    cdef CheckTables tables = block_tables(spmv, num_alpha_qubits)
+    cdef CheckPairCounts pairs
+    cdef size_t alpha = num_alpha_qubits
+    cdef size_t beta = spmv.oper.width - num_alpha_qubits
+    cdef size_t index
+    pairs[0] = alpha * (alpha - 1) // 2
+    pairs[1] = beta * (beta - 1) // 2
+    cdef vector[double] table = check_cross_sector_table[double](tables, pairs)
+    out = np.empty(table.size(), dtype=np.float64)
+    cdef double[::1] view = out
+    for index in range(table.size()):
+        view[index] = table[index]
+    return out.reshape(2 * pairs[1], 4 * pairs[0])
